@@ -144,12 +144,11 @@ class Peer:
 
     def stage(self, tag, prog, *args, data=None):
         base = f"{self.tmp_dir}/palace-sync-{tag}"
-        argv = [self.python, f"{base}.py", *args] + ([f"{base}.json"] if data is not None else [])
-        files = (
-            {f"{base}.py": prog, f"{base}.json": json.dumps(data)}
-            if data is not None
-            else {f"{base}.py": prog}
-        )
+        argv = [self.python, f"{base}.py"] * bool(prog) + [*args]
+        argv += [f"{base}.json"] * (data is not None)
+        files = {f"{base}.py": prog} if prog else {}
+        if data is not None:
+            files[f"{base}.json"] = json.dumps(data)
         if not self.remote:
             for path, text in files.items():
                 Path(path).write_text(text)
@@ -167,12 +166,13 @@ class Peer:
         out = self.sh(self.seed(projects) + f"sort -u {self.pending}")
         return [p for p in out.stdout.splitlines() if p.strip()]
 
-    def mine(self, proj: str):
+    def mine(self, proj: str, vectors=None):
         pre = f"{self.pre_mine} && " if getattr(self, "pre_mine", "") else ""
         self.sh(
             f"set -e\n{pre}PYTHONUNBUFFERED=1 PYTHONUTF8=1 PYTHONIOENCODING=utf-8 "
             f"{shlex.quote(self.mempalace)} mine {shlex.quote(f'{self.mirror_dir}/{proj}')} "
-            f"--mode convos --cursor --wing {shlex.quote(wing_for(proj))}\n"
+            f"--mode convos --cursor --wing {shlex.quote(wing_for(proj))}"
+            f"{f' --vectors {shlex.quote(vectors)}' if vectors else ''}\n"
             f"{{ grep -vxF -- {shlex.quote(proj)} {self.pending} || true; }} > {self.pending}.tmp\n"
             f"mv {self.pending}.tmp {self.pending}\n"
         )
@@ -259,7 +259,7 @@ def sync(src: Peer, dst: Peer, label: str, args) -> int:
             say(f"  ... {len(todo) - 20} more")
     if args.dry_run:
         return 0
-    projects = sorted({k.split("/")[0] for k in (*mine, *todo)})
+    projects, vectors = sorted({k.split("/")[0] for k in (*mine, *todo)}), None
     if todo:
         jobs = [[f, mine.get(f, 0) if f.endswith(".jsonl") else 0, have[f]] for f in todo]
         dst.sh(
@@ -267,23 +267,49 @@ def sync(src: Peer, dst: Peer, label: str, args) -> int:
             + f"printf '%s\\n' {' '.join(map(shlex.quote, sorted({f.split('/')[0] for f in todo})))}"
             + f" >> {dst.pending}\n"
         )
-        r = stream(src, dst, jobs, label)
+        r = stream(src, dst, jobs, label, src.projects_dir, dst.mirror_dir)
         if r["diverged"]:
             say(f"{len(r['diverged'])} mirror copies diverged from source; shipping them whole")
-            stream(src, dst, [[f, 0, have[f]] for f in r["diverged"]], label)
+            stream(
+                src,
+                dst,
+                [[f, 0, have[f]] for f in r["diverged"]],
+                label,
+                src.projects_dir,
+                dst.mirror_dir,
+            )
         say(f"shipped {sum(e - o for _, o, e in jobs):,} bytes")
+        vectors, line = ship_vectors(src, dst, todo, label)
+        say(f"shipped {line}")
     queue = dst.queue(projects)
     say(f"mining {len(queue)} of {len(projects)} projects")
     for proj in queue:
         say(f"mining {proj} -> wing {wing_for(proj)}")
-        dst.mine(proj)
+        dst.mine(proj, vectors)
     return len(todo)
 
 
-def stream(src: Peer, dst: Peer, jobs: list, label: str) -> dict:
+def ship_vectors(src: Peer, dst: Peer, todo: list, label: str):
     tag = label.lower().replace(" ", "-")
-    pack = src.stage(f"{tag}-pack", PACK_PROG, src.projects_dir, data=jobs)
-    unpack = dst.stage(f"{tag}-unpack", UNPACK_PROG, dst.mirror_dir)
+    name, sources = f"palace-sync-{tag}-vectors.npz", [f"{src.projects_dir}/{f}" for f in todo]
+    out = run(
+        src.stage(
+            f"{tag}-export",
+            None,
+            src.mempalace,
+            "export-vectors",
+            f"{src.tmp_dir}/{name}",
+            data=sources,
+        )
+    )
+    stream(src, dst, [[name, 0, 0]], label, src.tmp_dir, dst.tmp_dir)
+    return f"{dst.tmp_dir}/{name}", out.stderr.strip().splitlines()[-1]
+
+
+def stream(src: Peer, dst: Peer, jobs: list, label: str, src_root: str, dst_root: str) -> dict:
+    tag = label.lower().replace(" ", "-")
+    pack = src.stage(f"{tag}-pack", PACK_PROG, src_root, data=jobs)
+    unpack = dst.stage(f"{tag}-unpack", UNPACK_PROG, dst_root)
     p = subprocess.Popen(pack, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
     q = subprocess.run(unpack, stdin=p.stdout, capture_output=True)
     p.stdout.close()

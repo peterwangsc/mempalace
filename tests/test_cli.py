@@ -23,9 +23,6 @@ from mempalace.cli import (
 )
 
 
-# ── cmd_status ─────────────────────────────────────────────────────────
-
-
 @patch("mempalace.cli.MempalaceConfig")
 def test_cmd_status_default_palace(mock_config_cls):
     mock_config_cls.return_value.palace_path = "/fake/palace"
@@ -46,9 +43,6 @@ def test_cmd_status_custom_palace(mock_config_cls):
 
         expected = os.path.expanduser("~/my_palace")
         mock_miner.status.assert_called_once_with(palace_path=expected)
-
-
-# ── cmd_search ─────────────────────────────────────────────────────────
 
 
 @patch("mempalace.cli.MempalaceConfig")
@@ -80,9 +74,6 @@ def test_cmd_search_error_exits(mock_config_cls):
         assert exc_info.value.code == 1
 
 
-# ── cmd_instructions ───────────────────────────────────────────────────
-
-
 def test_cmd_instructions_calls_run_instructions():
     args = argparse.Namespace(name="help")
     with patch("mempalace.instructions_cli.run_instructions") as mock_run:
@@ -90,17 +81,11 @@ def test_cmd_instructions_calls_run_instructions():
         mock_run.assert_called_once_with(name="help")
 
 
-# ── cmd_hook ───────────────────────────────────────────────────────────
-
-
 def test_cmd_hook_calls_run_hook():
     args = argparse.Namespace(hook="session-start", harness="claude-code")
     with patch("mempalace.hooks_cli.run_hook") as mock_run:
         cmd_hook(args)
         mock_run.assert_called_once_with(hook_name="session-start", harness="claude-code")
-
-
-# ── cmd_init ───────────────────────────────────────────────────────────
 
 
 @patch("mempalace.cli.MempalaceConfig")
@@ -127,10 +112,6 @@ def test_cmd_init_with_entities(mock_config_cls, tmp_path):
         patch("mempalace.entity_detector.detect_entities", return_value=detected),
         patch("mempalace.entity_detector.confirm_entities", return_value=confirmed),
         patch("mempalace.room_detector_local.detect_rooms_local"),
-        # Pass 0 (corpus_origin) needs real file IO; this test mocks
-        # builtins.open globally for the entities.json write, which would
-        # break Pass 0's file-reading path. Patch Pass 0 out — a separate
-        # suite (tests/test_corpus_origin_integration.py) covers it directly.
         patch("mempalace.cli._run_pass_zero", return_value=None),
         patch("builtins.open", MagicMock()),
         patch("mempalace.cli._maybe_run_mine_after_init"),
@@ -163,10 +144,6 @@ def test_cmd_init_normalizes_wing_name_for_topics_registry(mock_config_cls, tmp_
         patch("mempalace.room_detector_local.detect_rooms_local"),
         patch("builtins.open", MagicMock()),
         patch("mempalace.cli._maybe_run_mine_after_init"),
-        # Pass-zero corpus-origin detection runs unconditionally inside
-        # cmd_init now (#1221 / #1223). It accesses MempalaceConfig fields
-        # that don't survive MagicMock stringification, so stub it out —
-        # this test only cares about the wing-slug write to the registry.
         patch("mempalace.cli._run_pass_zero", return_value=None),
     ):
         mock_register.return_value = "/tmp/known_entities.json"
@@ -192,9 +169,6 @@ def test_cmd_init_with_entities_zero_total(mock_config_cls, tmp_path, capsys):
     assert "No entities detected" in out
 
 
-# ── _maybe_run_mine_after_init (init → mine prompt, #1181) ─────────────
-
-
 def _init_args(tmp_path, *, yes=False, auto_mine=False):
     return argparse.Namespace(dir=str(tmp_path), yes=yes, auto_mine=auto_mine)
 
@@ -210,7 +184,7 @@ def _fake_scanned(tmp_path, n=3):
     paths = []
     for i in range(n):
         p = tmp_path / f"f{i}.txt"
-        p.write_text("x" * 1024)  # 1 KB each
+        p.write_text("x" * 1024)
         paths.append(p)
     return paths
 
@@ -264,9 +238,6 @@ def test_maybe_run_mine_prompt_declined_prints_hint(tmp_path, capsys):
         _maybe_run_mine_after_init(args, cfg)
         mock_mine.assert_not_called()
     out = capsys.readouterr().out
-    # shlex.quote is a no-op on POSIX-safe paths but wraps Windows paths
-    # (which contain backslashes) in single quotes, so the assertion has
-    # to mirror what the production code actually emits.
     assert f"mempalace mine {shlex.quote(str(tmp_path))}" in out
     assert "Skipped" in out
 
@@ -288,7 +259,7 @@ def test_maybe_run_mine_yes_alone_still_prompts(tmp_path):
         patch("builtins.input", return_value="n") as mock_input,
     ):
         _maybe_run_mine_after_init(args, cfg)
-        mock_input.assert_called_once()  # the prompt MUST fire
+        mock_input.assert_called_once()
         mock_mine.assert_not_called()
 
 
@@ -343,11 +314,7 @@ def test_maybe_run_mine_decline_quotes_path_with_spaces(tmp_path, capsys):
     ):
         _maybe_run_mine_after_init(args, cfg)
     out = capsys.readouterr().out
-    # shlex.quote wraps paths with spaces (and Windows backslashes) in
-    # single quotes — the assertion must use the same shlex form so the
-    # test passes on every platform's tmp_path layout.
     assert f"mempalace mine {shlex.quote(str(spaced_dir))}" in out
-    # Bare unquoted form must NOT appear — that's the bug we're guarding.
     assert f"mempalace mine {spaced_dir} " not in out
     assert f"mempalace mine {spaced_dir}`" not in out
 
@@ -396,11 +363,10 @@ def test_maybe_run_mine_estimate_appears_before_prompt(tmp_path, capsys):
 
     args = _init_args(tmp_path, yes=False, auto_mine=False)
     cfg = _fake_cfg(tmp_path)
-    scanned = _fake_scanned(tmp_path, n=4)  # 4 files * 1 KB each
+    scanned = _fake_scanned(tmp_path, n=4)
     captured_when_prompted = {}
 
     def fake_input(prompt):
-        # Snapshot what stdout looked like at the moment the prompt fires.
         captured_when_prompted["stdout"] = capsys.readouterr().out
         return "n"
 
@@ -415,9 +381,6 @@ def test_maybe_run_mine_estimate_appears_before_prompt(tmp_path, capsys):
     assert "4 files" in pre_prompt, f"file count missing from pre-prompt output: {pre_prompt!r}"
     assert "MB" in pre_prompt, f"size estimate missing from pre-prompt output: {pre_prompt!r}"
     assert "would be mined" in pre_prompt
-
-
-# ── cmd_mine ───────────────────────────────────────────────────────────
 
 
 @patch("mempalace.cli.MempalaceConfig")
@@ -477,6 +440,7 @@ def test_cmd_mine_convos_mode(mock_config_cls):
             extract_mode="general",
             cursor=False,
             smart_closets=False,
+            vectors=None,
         )
 
 
@@ -502,9 +466,6 @@ def test_cmd_mine_include_ignored_comma_split(mock_config_cls):
         assert call_kwargs["include_ignored"] == ["a.txt", "b.txt", "c.txt"]
 
 
-# ── cmd_wakeup ─────────────────────────────────────────────────────────
-
-
 @patch("mempalace.cli.MempalaceConfig")
 def test_cmd_wakeup(mock_config_cls, capsys):
     mock_config_cls.return_value.palace_path = "/fake/palace"
@@ -516,9 +477,6 @@ def test_cmd_wakeup(mock_config_cls, capsys):
     out = capsys.readouterr().out
     assert "Hello world context" in out
     assert "tokens" in out
-
-
-# ── cmd_split ──────────────────────────────────────────────────────────
 
 
 def test_cmd_split_basic():
@@ -533,11 +491,7 @@ def test_cmd_split_all_options():
     with patch("mempalace.split_mega_files.main") as mock_main:
         cmd_split(args)
         mock_main.assert_called_once()
-    # sys.argv should be restored
     assert sys.argv[0] != "mempalace split"
-
-
-# ── main() argparse dispatch ──────────────────────────────────────────
 
 
 def test_main_no_args_prints_help(capsys):
@@ -683,9 +637,6 @@ def test_main_compress_dispatches():
         mock_cmd.assert_called_once()
 
 
-# ── cmd_repair ─────────────────────────────────────────────────────────
-
-
 def _mock_backend_for(col=None, new_col=None):
     """Build a mock ChromaBackend whose get_collection/create_collection return *col* / *new_col*."""
     mock_backend = MagicMock()
@@ -790,9 +741,6 @@ def test_cmd_repair_aborts_without_confirmation(mock_config_cls, tmp_path, capsy
     out = capsys.readouterr().out
     assert "Aborted." in out
     mock_backend.create_collection.assert_not_called()
-
-
-# ── cmd_compress ───────────────────────────────────────────────────────
 
 
 @patch("mempalace.cli.MempalaceConfig")
@@ -939,7 +887,6 @@ def test_cmd_repair_trailing_slash_does_not_recurse():
     args = argparse.Namespace(palace="/tmp/fake_palace/")
     with patch("mempalace.cli.os.path.isdir", return_value=False):
         cmd_repair(args)
-    # Verify the rstrip logic: palace_path should not end with separator
     palace_path = os.path.expanduser(args.palace).rstrip(os.sep)
     backup_path = palace_path + ".backup"
     assert not backup_path.startswith(palace_path + os.sep)

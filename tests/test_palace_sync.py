@@ -153,9 +153,16 @@ def test_stream_appends_tails_replaces_notes_and_reships_divergence(tmp_path):
     have, mine = sync.scan(tmp_path / "src"), sync.scan(mirror)
     todo, held = sync.delta(have, mine)
     jobs = [[f, mine.get(f, 0) if f.endswith(".jsonl") else 0, have[f]] for f in todo]
-    r = sync.stream(src, dst, jobs, "PUSH claude")
+    r = sync.stream(src, dst, jobs, "PUSH claude", src.projects_dir, dst.mirror_dir)
     assert r == {"done": 3, "diverged": ["-proj/fork.jsonl"]}
-    sync.stream(src, dst, [[f, 0, have[f]] for f in r["diverged"]], "PUSH claude")
+    sync.stream(
+        src,
+        dst,
+        [[f, 0, have[f]] for f in r["diverged"]],
+        "PUSH claude",
+        src.projects_dir,
+        dst.mirror_dir,
+    )
     assert sync.scan(mirror) == have and held == []
     assert (mirror / "-proj" / "grow.jsonl").read_text() == "a\nb\n"
     assert (mirror / "-proj" / "fork.jsonl").read_text() == "x\ny\n"
@@ -167,7 +174,14 @@ def test_stream_rejects_a_short_pack(tmp_path):
     src, _, _ = shell_peer(tmp_path, "mac")
     (tmp_path / "src" / "-proj").mkdir(parents=True)
     with pytest.raises(SystemExit, match="pack exit"):
-        sync.stream(src, dst, [["-proj/missing.jsonl", 0, 5]], "PUSH claude")
+        sync.stream(
+            src,
+            dst,
+            [["-proj/missing.jsonl", 0, 5]],
+            "PUSH claude",
+            src.projects_dir,
+            dst.mirror_dir,
+        )
 
 
 def test_failed_mine_stays_queued(tmp_path):

@@ -41,14 +41,11 @@ from .version import __version__
 
 _MEMPALACE_PROJECT_FILES = ("mempalace.yaml", "entities.json")
 
-# Pass 0 corpus-origin sampling caps. Tier 1 reads FULL file content (no
-# front-bias sampling) but bounds total memory on enormous corpora. Tier 2
-# trims to a smaller view because LLM context windows are finite.
 _PASS_ZERO_MAX_FILES = 30
-_PASS_ZERO_PER_FILE_CAP = 100_000  # 100KB per file is generous for prose
-_PASS_ZERO_TOTAL_CAP = 5_000_000  # 5MB total ceiling — bounds memory
-_PASS_ZERO_LLM_PER_SAMPLE = 2_000  # for Tier 2 LLM call only
-_PASS_ZERO_LLM_MAX_SAMPLES = 20  # caps the LLM-tier sample count
+_PASS_ZERO_PER_FILE_CAP = 100_000
+_PASS_ZERO_TOTAL_CAP = 5_000_000
+_PASS_ZERO_LLM_PER_SAMPLE = 2_000
+_PASS_ZERO_LLM_MAX_SAMPLES = 20
 
 
 def _gather_origin_samples(project_dir) -> list:
@@ -122,37 +119,17 @@ def _run_pass_zero(project_dir, palace_dir, llm_provider) -> dict:
         print("  Skipping corpus-origin detection — no readable samples.")
         return None
 
-    # Tier 1 — always runs. Cheap regex grep, no API.
     result = detect_origin_heuristic(samples)
 
-    # Tier 2 — runs only when an LLM provider is available. The provider
-    # contract is best-effort: corpus_origin internally falls back to a
-    # conservative default on transport/parse failure, so we don't need a
-    # try/except here, but we still keep one for any unforeseen exception.
-    #
-    # MERGE-FIELDS, NOT REPLACE: Tier 2's persona/user/platform extraction
-    # is the whole reason to run it, but a weak local model (e.g. Ollama
-    # gemma4:e4b) can return a wrong likely_ai_dialogue/confidence call
-    # that overrides a confident heuristic answer. Per @igorls's review of
-    # PR #1211: keep the heuristic's likely_ai_dialogue + confidence
-    # (don't let a weak LLM flip a confident regex answer), and merge in
-    # LLM's persona-related fields + combined evidence.
     if llm_provider is not None:
         try:
             llm_result = detect_origin_llm(_trim_samples_for_llm(samples), llm_provider)
-            # Heuristic owns: likely_ai_dialogue, confidence (do NOT touch).
-            # LLM contributes: primary_platform, user_name, agent_persona_names
-            # (heuristic doesn't extract any of these).
             if llm_result.primary_platform:
                 result.primary_platform = llm_result.primary_platform
             if llm_result.user_name:
                 result.user_name = llm_result.user_name
             if llm_result.agent_persona_names:
                 result.agent_persona_names = list(llm_result.agent_persona_names)
-            # Combine evidence — keep both signal trails for the audit record,
-            # prefixed so the on-disk origin.json says which tier produced
-            # each entry. Idempotent: re-prefixing an already-tagged entry
-            # is a no-op.
             tier1_prefix = "Tier-1 heuristic: "
             tier2_prefix = "Tier-2 LLM: "
             heuristic_evidence = [
@@ -180,11 +157,8 @@ def _run_pass_zero(project_dir, palace_dir, llm_provider) -> dict:
             json.dump(wrapped, f, indent=2, ensure_ascii=False)
     except OSError as exc:
         print(f"  Could not write {origin_path}: {exc}", file=sys.stderr)
-        # Return the wrapped dict anyway so the in-memory pipeline still
-        # benefits from the detection result this run.
         return wrapped
 
-    # Banner — one line, two-space indent matching existing init style.
     res = result
     if res.likely_ai_dialogue:
         platform = res.primary_platform or "AI dialogue (platform unidentified)"
@@ -234,7 +208,6 @@ def cmd_init(args):
 
     cfg = MempalaceConfig()
 
-    # Resolve entity-detection languages: --lang overrides config.
     lang_arg = getattr(args, "lang", None)
     if lang_arg:
         languages = [s.strip() for s in lang_arg.split(",") if s.strip()] or ["en"]
@@ -243,11 +216,6 @@ def cmd_init(args):
         languages = cfg.entity_languages
     languages_tuple = tuple(languages)
 
-    # --llm is ON by default. --no-llm is the explicit opt-out. Provider
-    # precedence is unchanged (Ollama localhost first, then openai-compat,
-    # then anthropic). Never block init on a missing LLM: when no provider
-    # responds, print a one-line message pointing at --no-llm and fall
-    # through to heuristics-only.
     llm_provider = None
     if not getattr(args, "no_llm", False):
         provider_name = getattr(args, "llm_provider", "ollama") or "ollama"
@@ -263,11 +231,6 @@ def cmd_init(args):
             if ok:
                 llm_provider = candidate
                 print(f"  LLM enabled: {provider_name}/{provider_model}")
-                # Privacy warning (issue #24): if the configured endpoint
-                # sends data off the user's machine/network, surface that
-                # before init proceeds. URL-based — Ollama on localhost,
-                # LM Studio on LAN, etc. won't trigger; Anthropic /
-                # cloud OpenAI-compat / any non-local endpoint will.
                 if candidate.is_external_service:
                     print(
                         f"  ⚠ {provider_name} is an EXTERNAL API. Your folder "
@@ -276,11 +239,6 @@ def cmd_init(args):
                         f"retains, or uses your data. Pass --no-llm to keep "
                         f"init fully local."
                     )
-                    # Consent gate (issue #26): block init when the api_key
-                    # was acquired via env-fallback (stray credential in
-                    # shell env). Explicit --llm-api-key (api_key_source ==
-                    # "flag") means the user already opted in.
-                    # --accept-external-llm bypasses for CI / non-interactive.
                     api_key_source = getattr(candidate, "api_key_source", None)
                     accept_flag = getattr(args, "accept_external_llm", False)
                     if api_key_source == "env" and not accept_flag:
@@ -313,19 +271,12 @@ def cmd_init(args):
                 f"  LLM init failed ({e}). Running heuristics-only — pass --no-llm to silence this."
             )
 
-    # Pass 0: detect whether the corpus is AI-dialogue. Writes
-    # <palace>/.mempalace/origin.json and supplies corpus context to the
-    # entity classifier so it can correctly handle agent persona names
-    # (e.g. "Echo", "Sparrow") without misclassifying them as people.
     corpus_origin = _run_pass_zero(
         project_dir=args.dir,
         palace_dir=cfg.palace_path,
         llm_provider=llm_provider,
     )
 
-    # Pass 1: discover entities — manifests + git authors first, prose detection
-    # as supplement for names mentioned only in docs/notes. Optional phase-2
-    # LLM refinement runs inside discover_entities when llm_provider is given.
     print(f"\n  Scanning for entities in: {args.dir}")
     if languages_tuple != ("en",):
         print(f"  Languages: {', '.join(languages_tuple)}")
@@ -343,11 +294,6 @@ def cmd_init(args):
     )
     if total > 0:
         confirmed = confirm_entities(detected, yes=getattr(args, "yes", False))
-        # Save confirmed entities to <project>/entities.json (per-project
-        # audit trail — user can inspect or hand-edit) AND merge into the
-        # global registry the miner reads at mine time. Topics are kept
-        # separately so the miner can later compute cross-wing tunnels
-        # from shared topics (see palace_graph.compute_topic_tunnels).
         if confirmed["people"] or confirmed["projects"] or confirmed.get("topics"):
             project_path = Path(args.dir).expanduser().resolve()
             entities_path = project_path / "entities.json"
@@ -358,28 +304,17 @@ def cmd_init(args):
             from .config import normalize_wing_name
             from .miner import add_to_known_entities
 
-            # Match the slug ``room_detector_local`` writes into
-            # ``mempalace.yaml`` so the miner's tunnel lookup hits the
-            # same key in ``topics_by_wing`` at mine time (issue #1194 —
-            # without this, hyphenated dirnames silently lose tunnels).
             wing = normalize_wing_name(project_path.name)
             registry_path = add_to_known_entities(confirmed, wing=wing)
             print(f"  Registry updated: {registry_path}")
     else:
         print("  No entities detected — proceeding with directory-based rooms.")
 
-    # Pass 2: detect rooms from folder structure
     detect_rooms_local(project_dir=args.dir, yes=getattr(args, "yes", False))
     cfg.init()
 
-    # Pass 3: protect git repos from accidentally committing per-project files
     _ensure_mempalace_files_gitignored(args.dir)
 
-    # Pass 4: offer to run mine immediately. The directory just had its
-    # rooms + entities set up, so 99% of users will mine next anyway —
-    # asking here removes the "remember to type the next command" friction.
-    # `--auto-mine` skips the prompt and mines automatically; `--yes` is
-    # SCOPED to entity auto-accept and does NOT imply mining.
     _maybe_run_mine_after_init(args, cfg)
 
 
@@ -419,10 +354,6 @@ def _maybe_run_mine_after_init(args, cfg) -> None:
     project_dir = args.dir
     auto_mine = bool(getattr(args, "auto_mine", False))
 
-    # Single corpus walk: this scan feeds BOTH the "what would be mined"
-    # estimate the user sees in the prompt AND the file list mine() will
-    # process. We pass the result into mine() via the `files` kwarg so it
-    # doesn't re-walk the tree.
     try:
         scanned_files = scan_project(project_dir)
         file_count = len(scanned_files)
@@ -431,8 +362,6 @@ def _maybe_run_mine_after_init(args, cfg) -> None:
             try:
                 total_bytes += fp.stat().st_size
             except OSError:
-                # Skip files that vanished between scan and stat — mine()
-                # will skip them too.
                 continue
         size_str = _format_size_mb(total_bytes)
     except Exception:
@@ -440,9 +369,6 @@ def _maybe_run_mine_after_init(args, cfg) -> None:
         file_count = None
         size_str = None
 
-    # Show the scope estimate BEFORE the prompt so the user knows what
-    # they are agreeing to. On a real corpus mine takes minutes; hitting
-    # Enter on a default-Y prompt with no size cue is a footgun.
     if isinstance(file_count, int):
         if size_str:
             print(f"  ~{file_count} files (~{size_str}) would be mined into this palace.\n")
@@ -453,8 +379,6 @@ def _maybe_run_mine_after_init(args, cfg) -> None:
         try:
             answer = input("  Mine this directory now? [Y/n] ").strip().lower()
         except EOFError:
-            # Non-interactive stdin (e.g. piped) — treat like decline so
-            # we don't block. User can re-run with --auto-mine to opt in.
             answer = "n"
         if answer not in ("", "y", "yes"):
             print(f"\n  Skipped. Run `mempalace mine {shlex.quote(project_dir)}` when ready.")
@@ -468,9 +392,6 @@ def _maybe_run_mine_after_init(args, cfg) -> None:
             files=scanned_files,
         )
     except KeyboardInterrupt:
-        # mine() handles its own SIGINT summary + sys.exit(130); re-raise
-        # any KeyboardInterrupt that escapes (shouldn't happen) so the
-        # shell still sees a clean interrupt rather than a swallowed one.
         raise
     except Exception as e:
         print(f"\n  ERROR: mine failed: {e}", file=sys.stderr)
@@ -483,9 +404,6 @@ def cmd_mine(args):
     for raw in args.include_ignored or []:
         include_ignored.extend(part.strip() for part in raw.split(",") if part.strip())
 
-    # --redetect-origin re-runs corpus_origin on the current corpus state
-    # and overwrites <palace>/.mempalace/origin.json before mining proceeds.
-    # Heuristic-only by design — full LLM detection lives on `mempalace init`.
     if getattr(args, "redetect_origin", False):
         _run_pass_zero(
             project_dir=args.dir,
@@ -506,6 +424,7 @@ def cmd_mine(args):
             extract_mode=args.extract,
             cursor=getattr(args, "cursor", False),
             smart_closets=getattr(args, "smart_closets", False),
+            vectors=getattr(args, "vectors", None),
         )
     else:
         from .miner import mine
@@ -520,6 +439,19 @@ def cmd_mine(args):
             respect_gitignore=not args.no_gitignore,
             include_ignored=include_ignored,
         )
+
+
+def cmd_export_vectors(args):
+    import json
+
+    from .vectors import export
+
+    palace_path = os.path.expanduser(args.palace) if args.palace else MempalaceConfig().palace_path
+    with open(args.sources) as f:
+        sources = json.load(f)
+    with open(args.out, "wb") if args.out != "-" else os.fdopen(1, "wb", closefd=False) as out:
+        n = export(palace_path, sources, out)
+    print(f"{n} vectors for {len(sources)} files", file=sys.stderr)
 
 
 def cmd_sweep(args):
@@ -599,8 +531,6 @@ def cmd_split(args):
     from .split_mega_files import main as split_main
     import sys
 
-    # Rebuild argv for split_mega_files argparse
-    # Expand ~ and resolve to absolute path so split_mega_files sees a real path
     argv = ["--source", str(Path(args.dir).expanduser().resolve())]
     if args.output_dir:
         argv += ["--output-dir", args.output_dir]
@@ -696,7 +626,6 @@ def cmd_repair(args):
 
     backend = ChromaBackend()
 
-    # Try to read existing drawers
     try:
         col = backend.get_collection(palace_path, "mempalace_drawers")
         total = col.count()
@@ -715,7 +644,6 @@ def cmd_repair(args):
     ):
         return
 
-    # Extract all drawers in batches
     print("\n  Extracting drawers...")
     batch_size = 5000
     all_ids = []
@@ -732,13 +660,6 @@ def cmd_repair(args):
         offset += len(batch["ids"])
     print(f"  Extracted {len(all_ids)} drawers")
 
-    # ── #1208 guard ──────────────────────────────────────────────────
-    # Cross-check against the SQLite ground truth before doing anything
-    # destructive. Catches the user-reported case where chromadb's
-    # collection-layer get() silently caps at 10,000 rows even on much
-    # larger palaces (e.g. after manual HNSW quarantine). Override with
-    # --confirm-truncation-ok only after independently verifying the
-    # extraction count is real.
     try:
         check_extraction_safety(
             palace_path,
@@ -749,7 +670,6 @@ def cmd_repair(args):
         print(e.message)
         return
 
-    # Backup and rebuild
     palace_path = os.path.normpath(palace_path)
     backup_path = palace_path + ".backup"
     if os.path.exists(backup_path):
@@ -765,11 +685,6 @@ def cmd_repair(args):
 
     print("  Rebuilding collection...")
     backend.delete_collection(palace_path, "mempalace_drawers")
-    # Override the bloat guard for this rebuild — see comment in
-    # mempalace.repair.rebuild_index. The 50_000 sync_threshold strands
-    # up to ~50_000 records past the last flush boundary on a one-shot
-    # bulk rebuild; 1_000 keeps flushes frequent without re-introducing
-    # the resize-cycle bloat the guard exists to prevent.
     new_col = backend.create_collection(
         palace_path,
         "mempalace_drawers",
@@ -788,11 +703,6 @@ def cmd_repair(args):
         filed += len(batch_ids)
         print(f"  Re-filed {filed}/{len(all_ids)} drawers...")
 
-    # Post-rebuild reconciliation: chromadb's add() returns success
-    # even when the persistent HNSW silently fails to flush. Cross-check
-    # the new segment's hnsw_capacity_status against ``filed`` and
-    # refuse to declare success if diverged. The backup at
-    # ``backup_path`` is preserved for manual restore.
     from .backends.chroma import hnsw_capacity_status
 
     cap = hnsw_capacity_status(palace_path, "mempalace_drawers")
@@ -859,7 +769,6 @@ def cmd_compress(args):
 
     palace_path = os.path.expanduser(args.palace) if args.palace else MempalaceConfig().palace_path
 
-    # Load dialect (with optional entity config)
     config_path = args.config
     if not config_path:
         for candidate in ["entities.json", os.path.join(palace_path, "entities.json")]:
@@ -873,7 +782,6 @@ def cmd_compress(args):
     else:
         dialect = Dialect()
 
-    # Connect to palace
     backend = ChromaBackend()
     try:
         col = backend.get_collection(palace_path, "mempalace_drawers")
@@ -882,7 +790,6 @@ def cmd_compress(args):
         print("  Run: mempalace init <dir> then mempalace mine <dir>")
         sys.exit(1)
 
-    # Query drawers in batches to avoid SQLite variable limit (~999)
     where = {"wing": args.wing} if args.wing else None
     _BATCH = 500
     docs, metas, ids = [], [], []
@@ -948,7 +855,6 @@ def cmd_compress(args):
             print(f"    {compressed}")
             print()
 
-    # Store compressed versions (unless dry-run)
     if not args.dry_run:
         try:
             comp_col = backend.get_or_create_collection(palace_path, "mempalace_compressed")
@@ -968,9 +874,7 @@ def cmd_compress(args):
             print(f"  Error storing compressed drawers: {e}")
             sys.exit(1)
 
-    # Summary
     ratio = total_original / max(total_compressed, 1)
-    # Estimate tokens from char count (~3.8 chars/token for English text)
     orig_tokens = max(1, int(total_original / 3.8))
     comp_tokens = max(1, int(total_compressed / 3.8))
     print(f"  Total: {orig_tokens:,}t -> {comp_tokens:,}t ({ratio:.1f}x compression)")
@@ -1062,8 +966,6 @@ def cmd_closets_backfill(args):
 
     closets_col = None if args.dry_run else get_closets_collection(palace_path)
 
-    # Smart closet context: built once (IDF index is corpus-wide) and
-    # reused per source. Only resolved if --smart was requested.
     smart_ctx = None
     if getattr(args, "smart", False):
         from .smart_closets import _embedder_from_drawers_col, get_or_build_idf_index
@@ -1076,7 +978,6 @@ def cmd_closets_backfill(args):
             smart_ctx = {"idf_index": idf_index, "embedder": embedder}
             print(f"  Smart closets: n_docs={idf_index['n_docs']}, ngrams={len(idf_index['idf'])}")
 
-    # Pull all drawers (batched to dodge SQLite parameter limits, mirroring cmd_compress).
     _BATCH = 500
     by_source = defaultdict(lambda: {"ids": [], "docs": [], "metas": []})
     offset = 0
@@ -1214,7 +1115,6 @@ def main():
 
     sub = parser.add_subparsers(dest="command")
 
-    # init
     p_init = sub.add_parser("init", help="Detect rooms from your folder structure")
     p_init.add_argument("dir", help="Project directory to set up")
     p_init.add_argument(
@@ -1296,7 +1196,6 @@ def main():
         ),
     )
 
-    # mine
     p_mine = sub.add_parser("mine", help="Mine files into the palace")
     p_mine.add_argument("dir", help="Directory to mine")
     p_mine.add_argument(
@@ -1365,7 +1264,13 @@ def main():
         ),
     )
 
-    # sweep
+    p_mine.add_argument(
+        "--vectors", default=None, help="convos mode: .npz from export-vectors to reuse"
+    )
+    p_export = sub.add_parser("export-vectors", help="Write drawer vectors for source files")
+    p_export.add_argument("out", help="Output .npz path, or - for stdout")
+    p_export.add_argument("sources", help="JSON list of absolute source_file paths")
+
     p_sweep = sub.add_parser(
         "sweep",
         help="Tandem miner: catch anything the primary miner missed "
@@ -1376,14 +1281,12 @@ def main():
         help="A .jsonl transcript file, or a directory to scan recursively",
     )
 
-    # search
     p_search = sub.add_parser("search", help="Find anything, exact words")
     p_search.add_argument("query", help="What to search for")
     p_search.add_argument("--wing", default=None, help="Limit to one project")
     p_search.add_argument("--room", default=None, help="Limit to one room")
     p_search.add_argument("--results", type=int, default=5, help="Number of results")
 
-    # compress
     p_compress = sub.add_parser(
         "compress", help="Compress drawers using AAAK Dialect (~30x reduction)"
     )
@@ -1395,11 +1298,9 @@ def main():
         "--config", default=None, help="Entity config JSON (e.g. entities.json)"
     )
 
-    # wake-up
     p_wakeup = sub.add_parser("wake-up", help="Show L0 + L1 wake-up context (~600-900 tokens)")
     p_wakeup.add_argument("--wing", default=None, help="Wake-up for a specific project/wing")
 
-    # split
     p_split = sub.add_parser(
         "split",
         help="Split concatenated transcript mega-files into per-session files (run before mine)",
@@ -1422,7 +1323,6 @@ def main():
         help="Only split files containing at least N sessions (default: 2)",
     )
 
-    # hook
     p_hook = sub.add_parser(
         "hook",
         help="Run hook logic (reads JSON from stdin, outputs JSON to stdout)",
@@ -1442,7 +1342,6 @@ def main():
         help="Harness type (determines stdin JSON format)",
     )
 
-    # instructions
     p_instructions = sub.add_parser(
         "instructions",
         help="Output skill instructions to stdout",
@@ -1451,7 +1350,6 @@ def main():
     for instr_name in ["init", "search", "mine", "help", "status"]:
         instructions_sub.add_parser(instr_name, help=f"Output {instr_name} instructions")
 
-    # repair
     p_repair = sub.add_parser(
         "repair",
         help=(
@@ -1528,20 +1426,16 @@ def main():
         help="Print detected poisoned rows and exit without mutation (--mode max-seq-id only)",
     )
 
-    # repair-status — read-only HNSW capacity health check (#1222)
     sub.add_parser(
         "repair-status",
         help="Compare sqlite vs HNSW element counts (read-only; never opens a chromadb client)",
     )
 
-    # mcp
     sub.add_parser(
         "mcp",
         help="Show MCP setup command for connecting MemPalace to your AI client",
     )
 
-    # status
-    # migrate
     p_migrate = sub.add_parser(
         "migrate",
         help="Migrate palace from a different ChromaDB version (fixes 3.0.0 → 3.1.0 upgrade)",
@@ -1557,7 +1451,6 @@ def main():
 
     sub.add_parser("status", help="Show what's been filed")
 
-    # closets — index-layer maintenance
     p_closets = sub.add_parser(
         "closets",
         help="Closet index maintenance (backfill missing closets from existing drawers)",
@@ -1591,7 +1484,6 @@ def main():
         parser.print_help()
         return
 
-    # Handle two-level subcommands
     if args.command == "hook":
         if not getattr(args, "hook_action", None):
             p_hook.print_help()
@@ -1619,6 +1511,7 @@ def main():
     dispatch = {
         "init": cmd_init,
         "mine": cmd_mine,
+        "export-vectors": cmd_export_vectors,
         "split": cmd_split,
         "search": cmd_search,
         "sweep": cmd_sweep,
