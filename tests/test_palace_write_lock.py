@@ -192,3 +192,38 @@ def test_write_through_stale_system_refreshes(tmp_path, monkeypatch):
     assert len(clears) == 1  # our own write kept the tag current
 
     assert col.count() == 3
+
+
+def test_drawers_and_closets_share_one_system(tmp_path, monkeypatch):
+    """Alternating writes to two collections in one process never reload the
+    index; a write by another process reloads it once for both."""
+    import mempalace.backends.chroma as mod
+    from mempalace.backends.chroma import ChromaBackend, _bump_generation
+
+    backend = ChromaBackend()
+    palace = str(tmp_path)
+    drawers = backend.get_collection(palace, "mempalace_drawers", create=True)
+    closets = backend.get_collection(palace, "mempalace_closets", create=True)
+    clears = []
+    orig = mod.SharedSystemClient.clear_system_cache
+    monkeypatch.setattr(
+        mod.SharedSystemClient,
+        "clear_system_cache",
+        staticmethod(lambda: (clears.append(1), orig())[1]),
+    )
+
+    def write(n):
+        for col in (drawers, closets):
+            col.upsert(ids=[str(n)], documents=["d"], embeddings=[[0.1 * n] * 4])
+
+    for n in (1, 2, 3):
+        write(n)
+    assert not clears
+    assert drawers._collection._client is closets._collection._client
+
+    _bump_generation(palace)
+    write(4)
+    write(5)
+    assert len(clears) == 1
+    assert backend._clients[palace]._server is drawers._collection._client
+    assert drawers.count() == closets.count() == 5

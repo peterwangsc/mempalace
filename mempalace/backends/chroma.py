@@ -2,10 +2,12 @@
 
 import contextlib
 import datetime as _dt
+import gc
 import logging
 import os
 import sqlite3
 import uuid
+import weakref
 from pathlib import Path
 from typing import Any, Optional
 
@@ -805,6 +807,8 @@ def _as_list(v: Any) -> list:
 # System — a new PersistentClient alone returns the same instance) when
 # stale or unknown.
 _GENERATION_FILE = ".write_generation"
+_HANDLES: weakref.WeakSet = weakref.WeakSet()
+_BACKENDS: weakref.WeakSet = weakref.WeakSet()
 
 
 def _read_generation(palace_path: str) -> str:
@@ -837,6 +841,7 @@ class ChromaCollection(BaseCollection):
     def __init__(self, collection, palace_path: Optional[str] = None):
         self._collection = collection
         self._palace_path = palace_path
+        _HANDLES.add(self)
 
     def _write_lock(self):
         if self._palace_path:
@@ -844,25 +849,50 @@ class ChromaCollection(BaseCollection):
         return contextlib.nullcontext()
 
     def _ensure_fresh(self):
-        """Rebuild the collection through a fresh System if ours is stale.
+        """Move the collection onto a System that reflects the last write.
 
-        Called under the write lock. An untagged System (created by a raw
+        Called under the write lock. The drawers and closets of one process
+        share its cached System: when that System is already tagged with the
+        disk generation, only this handle is behind and it is rebound without
+        reloading the index. Otherwise another process has written: the cache
+        is cleared and every handle and backend in this process moves to the
+        new System, because one that kept the old would keep a second copy of
+        the index in memory. An untagged System (created by a raw
         ``PersistentClient`` path) is treated as stale — one redundant
         rebuild beats one corrupted segment.
         """
         path = self._palace_path
         if not path:
             return
-        if getattr(self._collection._client, "_mempalace_gen", None) == _read_generation(path):
+        gen = _read_generation(path)
+        if getattr(self._collection._client, "_mempalace_gen", None) == gen:
             return
-        name = self._collection.name
-        ef = getattr(self._collection, "_embedding_function", None)
+        if path in SharedSystemClient._identifier_to_system:
+            client = chromadb.PersistentClient(path=path)
+            if getattr(client._server, "_mempalace_gen", None) == gen:
+                self._rebind(client)
+                return
+            del client
         SharedSystemClient.clear_system_cache()
         client = chromadb.PersistentClient(path=path)
+        client._server._mempalace_gen = gen
+        self._rebind(client)
+        for handle in list(_HANDLES):
+            if handle is not self and handle._palace_path == path:
+                try:
+                    handle._rebind(client)
+                except chromadb.errors.NotFoundError:
+                    logger.debug("a handle's collection is gone from %s", path)
+        for backend in list(_BACKENDS):
+            if path in backend._clients:
+                backend._clients[path] = client
+        gc.collect()
+
+    def _rebind(self, client):
+        ef = getattr(self._collection, "_embedding_function", None)
         kwargs = {"embedding_function": ef} if ef is not None else {}
-        self._collection = client.get_collection(name, **kwargs)
+        self._collection = client.get_collection(self._collection.name, **kwargs)
         _pin_hnsw_threads(self._collection)
-        self._collection._client._mempalace_gen = _read_generation(path)
 
     def _mark_written(self):
         if self._palace_path:
@@ -1114,6 +1144,7 @@ class ChromaBackend(BaseBackend):
         # palace_path -> (inode, mtime) of chroma.sqlite3 at cache time.
         self._freshness: dict[str, tuple[int, float]] = {}
         self._closed = False
+        _BACKENDS.add(self)
 
     @staticmethod
     def _resolve_embedding_function():
@@ -1208,7 +1239,10 @@ class ChromaBackend(BaseBackend):
                 if palace_path not in ChromaBackend._quarantined_paths:
                     quarantine_stale_hnsw(palace_path)
                     ChromaBackend._quarantined_paths.add(palace_path)
+                first = palace_path not in SharedSystemClient._identifier_to_system
                 cached = chromadb.PersistentClient(path=palace_path)
+                if first:
+                    cached._server._mempalace_gen = _read_generation(palace_path)
             self._clients[palace_path] = cached
             # Re-stat after the client constructor runs: chromadb creates
             # chroma.sqlite3 lazily, so the stat captured before the call

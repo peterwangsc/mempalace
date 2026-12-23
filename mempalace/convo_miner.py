@@ -691,39 +691,45 @@ def _mine_with_cursor(
             _write_cursor(collection, source_file, wing, agent, safe_offset)
             return 0, room_counts_delta, "ok"
 
-        drawers_added = 0
+        filed_at = datetime.now().isoformat()
+        rows: dict = {}
         for chunk in chunks:
             chunk_room = chunk.get("memory_type", room) if extract_mode == "general" else room
-            if extract_mode == "general":
-                room_counts_delta[chunk_room] += 1
             drawer_id = (
                 f"drawer_{wing}_{chunk_room}_"
                 f"{hashlib.sha256((source_file + chunk['content']).encode()).hexdigest()[:24]}"
             )
+            if extract_mode == "general" and drawer_id not in rows:
+                room_counts_delta[chunk_room] += 1
+            rows[drawer_id] = (
+                chunk["content"],
+                {
+                    "wing": wing,
+                    "room": chunk_room,
+                    "hall": _detect_hall_cached(chunk["content"]),
+                    "source_file": source_file,
+                    "chunk_index": chunk["chunk_index"],
+                    "added_by": agent,
+                    "filed_at": filed_at,
+                    "ingest_mode": "convos",
+                    "extract_mode": extract_mode,
+                    "normalize_version": NORMALIZE_VERSION,
+                    "cursor_appended": True,
+                },
+            )
+        drawers_added = 0
+        ids = list(rows)
+        for start in range(0, len(ids), DRAWER_UPSERT_BATCH_SIZE):
+            part = ids[start : start + DRAWER_UPSERT_BATCH_SIZE]
             try:
                 collection.upsert(
-                    documents=[chunk["content"]],
-                    ids=[drawer_id],
-                    metadatas=[
-                        {
-                            "wing": wing,
-                            "room": chunk_room,
-                            "hall": _detect_hall_cached(chunk["content"]),
-                            "source_file": source_file,
-                            "chunk_index": chunk["chunk_index"],
-                            "added_by": agent,
-                            "filed_at": datetime.now().isoformat(),
-                            "ingest_mode": "convos",
-                            "extract_mode": extract_mode,
-                            "normalize_version": NORMALIZE_VERSION,
-                            "cursor_appended": True,
-                        }
-                    ],
+                    documents=[rows[i][0] for i in part],
+                    ids=part,
+                    metadatas=[rows[i][1] for i in part],
                 )
-                drawers_added += 1
-            except Exception as e:
-                if "already exists" not in str(e).lower():
-                    return drawers_added, room_counts_delta, "fallback"
+            except Exception:
+                return drawers_added, room_counts_delta, "fallback"
+            drawers_added += len(part)
 
         _write_cursor(collection, source_file, wing, agent, safe_offset)
 
